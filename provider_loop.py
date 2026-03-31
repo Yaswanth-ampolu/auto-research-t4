@@ -70,7 +70,47 @@ REWRITE_SCHEMA = {
     "required": ["description", "new_train_py"],
 }
 
+PARAM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "description": {"type": "string"},
+        "param": {"type": "string"},
+        "new_value": {"type": "string"},
+    },
+    "required": ["description", "param", "new_value"],
+}
+
 SUMMARY_RE = re.compile(r"^(val_bpb|peak_vram_mb):\s+(.+)$")
+PARAM_LINE_RE = re.compile(r"^(?P<name>[A-Z_]+)\s*=\s*(?P<value>.+?)\s*$", flags=re.M)
+EDITABLE_PARAM_NAMES = [
+    "TOTAL_BATCH_SIZE",
+    "EMBEDDING_LR",
+    "UNEMBEDDING_LR",
+    "MATRIX_LR",
+    "SCALAR_LR",
+    "WEIGHT_DECAY",
+    "ADAM_BETAS",
+    "WARMUP_RATIO",
+    "WARMDOWN_RATIO",
+    "FINAL_LR_FRAC",
+    "DEPTH",
+    "DEVICE_BATCH_SIZE",
+]
+NUMERIC_BOUNDED_PARAMS = {
+    "EMBEDDING_LR": (1e-5, 1.0),
+    "UNEMBEDDING_LR": (1e-5, 0.1),
+    "MATRIX_LR": (1e-5, 0.2),
+    "SCALAR_LR": (1e-5, 1.0),
+    "WEIGHT_DECAY": (0.0, 1.0),
+    "WARMUP_RATIO": (0.0, 0.5),
+    "WARMDOWN_RATIO": (0.0, 1.0),
+    "FINAL_LR_FRAC": (0.0, 1.0),
+}
+INTEGER_BOUNDED_PARAMS = {
+    "TOTAL_BATCH_SIZE": (2**10, 2**18),
+    "DEPTH": (2, 8),
+    "DEVICE_BATCH_SIZE": (1, 64),
+}
 
 
 @dataclass
@@ -128,7 +168,12 @@ def _extract_text_from_gemini(data: dict[str, Any]) -> str:
     return "\n".join(texts).strip()
 
 
-def get_llm_response(messages: list[dict[str, str]], config: ProviderConfig, retries: int = 3) -> str:
+def get_llm_response(
+    messages: list[dict[str, str]],
+    config: ProviderConfig,
+    retries: int = 3,
+    response_schema: dict[str, Any] | None = None,
+) -> str:
     for attempt in range(retries):
         try:
             provider = config.provider
@@ -185,7 +230,7 @@ def get_llm_response(messages: list[dict[str, str]], config: ProviderConfig, ret
                     "generationConfig": {
                         "temperature": 0.2,
                         "responseMimeType": "application/json",
-                        "responseSchema": REWRITE_SCHEMA,
+                        "responseSchema": response_schema or REWRITE_SCHEMA,
                     },
                 }
                 url = f"{config.base_url}/{config.model}:generateContent"
@@ -209,6 +254,23 @@ def extract_json_object(text: str) -> dict[str, Any]:
     if not match:
         raise ValueError(f"Could not find JSON object in response: {text[:200]!r}")
     return json.loads(match.group(0))
+
+
+def get_editable_params(train_text: str) -> dict[str, str]:
+    params: dict[str, str] = {}
+    for match in PARAM_LINE_RE.finditer(train_text):
+        name = match.group("name")
+        if name in EDITABLE_PARAM_NAMES:
+            params[name] = match.group("value").strip()
+    return params
+
+
+def get_hyperparameter_block(train_text: str) -> str:
+    params = get_editable_params(train_text)
+    if not params:
+        raise ValueError("Could not locate editable train.py hyperparameters")
+    lines = [f"{name} = {params[name]}" for name in EDITABLE_PARAM_NAMES if name in params]
+    return "\n".join(lines)
 
 
 def read_text(path: str | Path) -> str:
@@ -276,6 +338,51 @@ Recent results.tsv entries:
     return [{"role": "user", "content": content}]
 
 
+def build_param_messages(
+    train_text: str,
+    prepare_text: str,
+    history_str: str,
+    best_bpb: float,
+    branch: str,
+    current_commit: str,
+) -> list[dict[str, str]]:
+    block = get_hyperparameter_block(train_text)
+    allowed = ", ".join(EDITABLE_PARAM_NAMES)
+    content = f"""You are running an autonomous LLM-training experiment loop on a small T4-oriented setup.
+
+Repository facts:
+- Branch: {branch}
+- Starting commit: {current_commit}
+- Best val_bpb so far: {best_bpb:.6f}
+- The training run uses the fixed time budget already defined in prepare.py.
+- You may change exactly one existing hyperparameter assignment in train.py.
+- You must not modify prepare.py or the benchmark logic.
+- Avoid repeating failed ideas.
+- Prefer stability first: reduce NaNs, avoid syntax errors, avoid large disruptive changes.
+- Return JSON only.
+
+Return exactly this JSON object:
+{{
+  "description": "short plain-English summary of the single experiment",
+  "param": "EXACT_PARAM_NAME",
+  "new_value": "valid Python expression for that assignment"
+}}
+
+Allowed parameter names:
+{allowed}
+
+Current editable block from train.py:
+{block}
+
+Relevant prepare.py context:
+{prepare_text}
+
+Recent results.tsv entries:
+{history_str}
+"""
+    return [{"role": "user", "content": content}]
+
+
 def validate_train_source(source: str) -> None:
     if not source.strip():
         raise ValueError("new_train_py is empty")
@@ -285,6 +392,55 @@ def validate_train_source(source: str) -> None:
             continue
     if "from prepare import" not in source:
         raise ValueError("new_train_py no longer imports prepare.py runtime helpers")
+
+
+def _validate_param_value(param: str, new_value: str) -> None:
+    try:
+        value = ast.literal_eval(new_value)
+    except Exception as exc:
+        raise ValueError(f"Invalid Python literal for {param}: {new_value!r}") from exc
+
+    if param in NUMERIC_BOUNDED_PARAMS:
+        if not isinstance(value, (int, float)):
+            raise ValueError(f"{param} must be numeric")
+        low, high = NUMERIC_BOUNDED_PARAMS[param]
+        numeric = float(value)
+        if not (low <= numeric <= high):
+            raise ValueError(f"{param} out of range: {numeric}")
+        return
+
+    if param in INTEGER_BOUNDED_PARAMS:
+        if not isinstance(value, int):
+            raise ValueError(f"{param} must be an integer literal")
+        low, high = INTEGER_BOUNDED_PARAMS[param]
+        if not (low <= value <= high):
+            raise ValueError(f"{param} out of range: {value}")
+        if param == "TOTAL_BATCH_SIZE" and value & (value - 1) != 0:
+            raise ValueError("TOTAL_BATCH_SIZE must stay a power of two")
+        return
+
+    if param == "ADAM_BETAS":
+        if not (isinstance(value, tuple) and len(value) == 2 and all(isinstance(x, (int, float)) for x in value)):
+            raise ValueError("ADAM_BETAS must be a tuple of two numbers")
+        beta1, beta2 = float(value[0]), float(value[1])
+        if not (0.0 < beta1 < 1.0 and 0.0 < beta2 < 1.0):
+            raise ValueError("ADAM_BETAS values must be between 0 and 1")
+        return
+
+    raise ValueError(f"Unhandled parameter validation for {param}")
+
+
+def apply_param_change(train_text: str, param: str, new_value: str) -> tuple[str, str]:
+    if param not in EDITABLE_PARAM_NAMES:
+        raise ValueError(f"Parameter {param!r} is not editable")
+    _validate_param_value(param, new_value)
+    pattern = re.compile(rf"^(?P<prefix>{re.escape(param)}\s*=\s*)(?P<value>.+?)\s*$", flags=re.M)
+    match = pattern.search(train_text)
+    if not match:
+        raise ValueError(f"Could not locate assignment line for {param}")
+    old_line = match.group(0)
+    new_line = f"{match.group('prefix')}{new_value}"
+    return pattern.sub(new_line, train_text, count=1), old_line
 
 
 def propose_train_rewrite(
@@ -310,7 +466,7 @@ def propose_train_rewrite(
         branch=branch,
         current_commit=commit,
     )
-    response_text = get_llm_response(messages, config)
+    response_text = get_llm_response(messages, config, response_schema=REWRITE_SCHEMA)
     response_json = extract_json_object(response_text)
     missing = {"description", "new_train_py"} - set(response_json)
     if missing:
@@ -319,6 +475,38 @@ def propose_train_rewrite(
     validate_train_source(new_train)
     if new_train == train_text:
         raise ValueError("Provider returned train.py unchanged")
+    response_json["raw_response"] = response_text
+    return new_train, response_json
+
+
+def propose_param_change(
+    repo_root: str | Path,
+    history_str: str,
+    best_bpb: float,
+    config: ProviderConfig,
+) -> tuple[str, dict[str, Any]]:
+    repo_root = Path(repo_root)
+    train_text = read_text(repo_root / "train.py")
+    prepare_text = read_text(repo_root / "prepare.py")
+    branch = current_branch(repo_root)
+    commit = current_commit(repo_root)
+    messages = build_param_messages(
+        train_text=train_text,
+        prepare_text=prepare_text,
+        history_str=history_str,
+        best_bpb=best_bpb,
+        branch=branch,
+        current_commit=commit,
+    )
+    response_text = get_llm_response(messages, config, response_schema=PARAM_SCHEMA)
+    response_json = extract_json_object(response_text)
+    missing = {"description", "param", "new_value"} - set(response_json)
+    if missing:
+        raise ValueError(f"Missing response keys: {sorted(missing)}")
+    param = str(response_json["param"]).strip()
+    new_value = str(response_json["new_value"]).strip()
+    new_train, old_line = apply_param_change(train_text, param, new_value)
+    response_json["old_line"] = old_line
     response_json["raw_response"] = response_text
     return new_train, response_json
 

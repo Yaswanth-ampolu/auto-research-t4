@@ -7,8 +7,8 @@ Files in active use:
 - `prepare.py` prepares data, tokenizer assets, dataloaders, and evaluation.
 - `train.py` is the editable training file.
 - `provider_loop.py` runs the provider-backed edit loop.
-- `analysis.ipynb` is the analysis notebook.
-- `collab-kagg.ipynb` is the working notebook for local testing.
+- `t4-colab-loop.ipynb` is the main notebook for running the git-backed T4 experiment loop.
+- `collab-kagg.ipynb` is an older notebook retained only as a local reference.
 - `agent.md` is the local operating note for the agent loop.
 
 Shared storage layout:
@@ -38,9 +38,16 @@ uv run train.py
 
 Notebook flow:
 
-- open `collab-kagg.ipynb` for provider-selected git-backed experiments
-- use `analysis.ipynb` to inspect results
+- open `t4-colab-loop.ipynb`
+- the notebook asks for a provider, model, timeout, and run tag
+- if the provider needs a key, it prompts with `getpass()` and does not write the key into repo files
+- it checks the shared environment and shared dataset/tokenizer cache under `/home/jovyan/shared/autoresearch-t4-support`
+- it creates or reuses a local git branch for the run
+- it records a baseline run in `results.tsv` if one does not exist yet
+- the AI proposes one safe hyperparameter change at a time for `train.py`
+- each candidate change is committed, trained for the fixed 5-minute budget, and either kept or reverted by restoring only `train.py`
 - experiment logs are written to `results.tsv`
+- `progress.png` can be generated from the recorded results
 
 Current target:
 

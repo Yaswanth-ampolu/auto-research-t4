@@ -677,12 +677,21 @@ def reset_to_commit(repo_root: str | Path, commit_hash: str) -> None:
     _git(repo_root, ["reset", "--hard", commit_hash])
 
 
+def restore_train_file_from_commit(repo_root: str | Path, commit_hash: str) -> None:
+    repo_root = Path(repo_root)
+    result = _git(repo_root, ["show", f"{commit_hash}:train.py"])
+    (repo_root / "train.py").write_text(result.stdout)
+
+
 def write_train_file(repo_root: str | Path, source: str) -> None:
     validate_train_source(source)
     (Path(repo_root) / "train.py").write_text(source)
 
 
 def save_progress_plot(repo_root: str | Path, output_name: str = "progress.png") -> Path:
+    os.environ["MPLBACKEND"] = "Agg"
+    import matplotlib
+    matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
     import pandas as pd
 
@@ -692,7 +701,9 @@ def save_progress_plot(repo_root: str | Path, output_name: str = "progress.png")
     if df.empty:
         raise ValueError("results.tsv is empty")
 
-    df_plot = df[df["status"] != "crash"].copy().reset_index(drop=True)
+    df["val_bpb"] = pd.to_numeric(df["val_bpb"], errors="coerce")
+    df_plot = df[df["status"] != "crash"].copy()
+    df_plot = df_plot[df_plot["val_bpb"].notna()].reset_index(drop=True)
     if df_plot.empty:
         raise ValueError("No non-crash experiments to plot")
 

@@ -58,10 +58,14 @@ def _resolve_cache_dir():
 CACHE_DIR = _resolve_cache_dir()
 DATA_DIR = os.path.join(CACHE_DIR, "data")
 TOKENIZER_DIR = os.path.join(CACHE_DIR, "tokenizer")
-BASE_URL = "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main"
-MAX_SHARD = 0
-VAL_SHARD = 6542
-VAL_FILENAME = f"shard_{VAL_SHARD:05d}.parquet"
+BASE_URL = "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/data"
+TRAIN_FILENAMES = [
+    "train-00000-of-00004-2d5a1467fff1081b.parquet",
+    "train-00001-of-00004-5852b56a2bd28fd9.parquet",
+    "train-00002-of-00004-a26307300439e943.parquet",
+    "train-00003-of-00004-d243063613e5a057.parquet",
+]
+VAL_FILENAME = "validation-00000-of-00001-869c898b519ad725.parquet"
 VOCAB_SIZE = 2048
 
 SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
@@ -69,9 +73,7 @@ SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| 
 SPECIAL_TOKENS = [f"<|reserved_{i}|>" for i in range(4)]
 BOS_TOKEN = "<|reserved_0|>"
 
-def download_single_shard(index):
-    """Download one parquet shard with retries. Returns True on success."""
-    filename = f"shard_{index:05d}.parquet"
+def download_single_file(filename):
     filepath = os.path.join(DATA_DIR, filename)
     if os.path.exists(filepath):
         return True
@@ -103,36 +105,37 @@ def download_single_shard(index):
     return False
 
 def download_data(num_shards, download_workers=8):
-    """Download training shards + pinned validation shard."""
     os.makedirs(DATA_DIR, exist_ok=True)
-    num_train = min(num_shards, MAX_SHARD)
-    ids = list(range(num_train))
-    if VAL_SHARD not in ids:
-        ids.append(VAL_SHARD)
+    num_train = min(num_shards, len(TRAIN_FILENAMES))
+    filenames = TRAIN_FILENAMES[:num_train] + [VAL_FILENAME]
 
-    existing = sum(1 for i in ids if os.path.exists(os.path.join(DATA_DIR, f"shard_{i:05d}.parquet")))
-    if existing == len(ids):
-        print(f"Data: all {len(ids)} shards already downloaded at {DATA_DIR}")
+    existing = sum(1 for name in filenames if os.path.exists(os.path.join(DATA_DIR, name)))
+    if existing == len(filenames):
+        print(f"Data: all {len(filenames)} files already downloaded at {DATA_DIR}")
         return
 
-    needed = len(ids) - existing
-    print(f"Data: downloading {needed} shards ({existing} already exist)...")
+    needed = len(filenames) - existing
+    print(f"Data: downloading {needed} files ({existing} already exist)...")
 
     workers = max(1, min(download_workers, needed))
     with Pool(processes=workers) as pool:
-        results = pool.map(download_single_shard, ids)
+        results = pool.map(download_single_file, filenames)
 
     ok = sum(1 for r in results if r)
-    print(f"Data: {ok}/{len(ids)} shards ready at {DATA_DIR}")
+    print(f"Data: {ok}/{len(filenames)} files ready at {DATA_DIR}")
 
 def list_parquet_files():
-    """Return sorted list of parquet file paths in the data directory."""
     files = sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".parquet") and not f.endswith(".tmp"))
     return [os.path.join(DATA_DIR, f) for f in files]
 
+def train_parquet_files():
+    explicit = [os.path.join(DATA_DIR, name) for name in TRAIN_FILENAMES if os.path.exists(os.path.join(DATA_DIR, name))]
+    if explicit:
+        return explicit
+    return [path for path in list_parquet_files() if not path.endswith(VAL_FILENAME)]
+
 def text_iterator(max_chars=1_000_000_000, doc_cap=10_000):
-    """Yield documents from training split (all shards except pinned val shard)."""
-    parquet_paths = [p for p in list_parquet_files() if not p.endswith(VAL_FILENAME)]
+    parquet_paths = train_parquet_files()
     nchars = 0
     for filepath in parquet_paths:
         pf = pq.ParquetFile(filepath)
@@ -248,14 +251,12 @@ def get_token_bytes(device="cpu"):
         return torch.load(f, map_location=device)
 
 def _document_batches(split, tokenizer_batch_size=128):
-    """Infinite iterator over document batches from parquet files."""
-    parquet_paths = list_parquet_files()
-    assert len(parquet_paths) > 0, "No parquet files found. Run prepare.py first."
     val_path = os.path.join(DATA_DIR, VAL_FILENAME)
     if split == "train":
-        parquet_paths = [p for p in parquet_paths if p != val_path]
+        parquet_paths = train_parquet_files()
     else:
         parquet_paths = [val_path]
+    assert len(parquet_paths) > 0, f"No {split} parquet files found. Run prepare.py first."
     epoch = 1
     while True:
         for filepath in parquet_paths:
@@ -339,7 +340,7 @@ def evaluate_bpb(model, tokenizer, batch_size):
     """
     token_bytes = get_token_bytes(device="cuda")
     val_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val")
-    steps = EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
+    steps = max(1, EVAL_TOKENS // (batch_size * MAX_SEQ_LEN))
     total_nats = 0.0
     total_bytes = 0
     for _ in range(steps):
@@ -350,15 +351,17 @@ def evaluate_bpb(model, tokenizer, batch_size):
         mask = nbytes > 0
         total_nats += (loss_flat * mask).sum().item()
         total_bytes += nbytes.sum().item()
+    if total_bytes == 0:
+        raise ValueError("Validation byte count is zero. Check dataset files and eval token settings.")
     return total_nats / (math.log(2) * total_bytes)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Prepare data and tokenizer for autoresearch")
-    parser.add_argument("--num-shards", type=int, default=10, help="Number of training shards to download (-1 = all). Val shard is always pinned.")
+    parser.add_argument("--num-shards", type=int, default=1, help="Number of TinyStories train files to download (-1 = all). Validation is always included.")
     parser.add_argument("--download-workers", type=int, default=8, help="Number of parallel download workers")
     args = parser.parse_args()
 
-    num_shards = MAX_SHARD if args.num_shards == -1 else args.num_shards
+    num_shards = len(TRAIN_FILENAMES) if args.num_shards == -1 else args.num_shards
 
     print(f"Cache directory: {CACHE_DIR}")
     print()

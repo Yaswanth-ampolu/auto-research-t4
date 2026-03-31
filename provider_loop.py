@@ -438,15 +438,20 @@ def _git(repo_root: str | Path, args: list[str], check: bool = True) -> subproce
     )
 
 
+def _ensure_git_identity(repo_root: str | Path) -> None:
+    name = _git(repo_root, ["config", "--get", "user.name"], check=False).stdout.strip()
+    email = _git(repo_root, ["config", "--get", "user.email"], check=False).stdout.strip()
+    if not name:
+        _git(repo_root, ["config", "user.name", "Yaswanth-ampolu"])
+    if not email:
+        _git(repo_root, ["config", "user.email", "ampoluyaswanth2002@gmail.com"])
+
+
 def ensure_local_git_repo(repo_root: str | Path) -> None:
     repo_root = Path(repo_root)
     if not (repo_root / ".git").exists():
         _git(repo_root, ["init", "-b", "main"])
-        _git(repo_root, ["config", "user.name", "autoresearch"])
-        _git(repo_root, ["config", "user.email", "autoresearch@local"])
-    else:
-        _git(repo_root, ["config", "user.name", "autoresearch"])
-        _git(repo_root, ["config", "user.email", "autoresearch@local"])
+    _ensure_git_identity(repo_root)
     try:
         _git(repo_root, ["rev-parse", "--verify", "HEAD"])
     except subprocess.CalledProcessError:
@@ -487,3 +492,34 @@ def reset_to_commit(repo_root: str | Path, commit_hash: str) -> None:
 def write_train_file(repo_root: str | Path, source: str) -> None:
     validate_train_source(source)
     (Path(repo_root) / "train.py").write_text(source)
+
+
+def save_progress_plot(repo_root: str | Path, output_name: str = "progress.png") -> Path:
+    import matplotlib.pyplot as plt
+    import pandas as pd
+
+    repo_root = Path(repo_root)
+    results_path = ensure_results_file(repo_root)
+    df = pd.read_csv(results_path, sep="\t")
+    if df.empty:
+        raise ValueError("results.tsv is empty")
+
+    df_plot = df[df["status"] != "crash"].copy().reset_index(drop=True)
+    if df_plot.empty:
+        raise ValueError("No non-crash experiments to plot")
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    colors = ["#2ca02c" if status == "keep" else "#d62728" for status in df_plot["status"]]
+    ax.scatter(range(len(df_plot)), df_plot["val_bpb"], c=colors, s=60, zorder=5)
+    ax.plot(range(len(df_plot)), df_plot["val_bpb"], color="#888888", linewidth=1, alpha=0.5, zorder=4)
+    ax.plot(range(len(df_plot)), df_plot["val_bpb"].cummin(), color="#2ca02c", linewidth=2, zorder=6, label="best so far")
+    ax.set_xlabel("experiment")
+    ax.set_ylabel("val_bpb")
+    ax.set_title("t4 autoresearch progress")
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend(fontsize=9)
+    plt.tight_layout()
+    output_path = repo_root / output_name
+    plt.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return output_path

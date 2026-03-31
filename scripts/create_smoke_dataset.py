@@ -15,9 +15,9 @@ if str(REPO_ROOT) not in sys.path:
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from prepare import DATA_DIR, VAL_FILENAME
+from prepare import DATA_DIR, TRAIN_FILENAMES, VAL_FILENAME
 
-TRAIN_FILENAME = "shard_00000.parquet"
+TRAIN_FILENAME = TRAIN_FILENAMES[0]
 
 TRAIN_TEXTS = [
     "The cat sat on the warm window and watched the rain.",
